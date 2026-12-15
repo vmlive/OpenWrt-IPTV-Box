@@ -10,7 +10,36 @@
 curl -fsSL https://raw.githubusercontent.com/vmlive/OpenWrt-IPTV-Box/main/iptv.sh -o /tmp/iptv.sh && sh /tmp/iptv.sh verify
 ```
 
-确认副本通过验证后，完成下方私有仓库与令牌准备，再执行备份。恢复前先核对新机网络映射及管理通道。本版只迁移代理配置，不自动重建出厂网络。
+确认副本通过验证后，完成下方私有仓库与令牌准备，再执行备份。恢复前先核对新机网络映射及管理通道。restore 只迁移代理配置。新机可先运行 plan 预览网络调整。
+
+## 只读验证云备份
+
+在旧机或新机上使用只读令牌，从菜单选取配置。此操作只下载至临时目录，检查解码和 UCI 服务段，不安装或重启服务。不会访问订阅地址。
+
+```sh
+sh /tmp/iptv.sh check-restore user/iptv-config
+```
+
+## 新机初始化（实验功能）
+
+仅适用于 GL-MT300N-V2、GL.iNet 4.3.31、WAN 为 eth0.2 DHCP、br-lan 仅有 eth0.1 的新设备。旧设备或已建 IPTV 接口时请继续使用 restore。请先完成 GL 首次开机设置，备份系统，验证 GoodCloud 管理和 Wi-Fi 应急入口。现场操作，**先拔掉 LAN 线，只接 WAN**，避免原厂 DHCP 服务接入光猫 iTV 网。不要通过即将断开的 LAN 口运行。
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vmlive/OpenWrt-IPTV-Box/main/iptv.sh -o /tmp/iptv.sh && sh /tmp/iptv.sh plan
+```
+
+plan 只在临时目录生成候选配置，不需要令牌。确认显示的家庭私网整段可信且有现场恢复手段，再执行以下命令，替换仓库名。
+
+```sh
+sh /tmp/iptv.sh init user/iptv-config
+```
+
+1. 选择配置并确认。按需运行官方安装器，建议选旧机已验证的版本。初始化不会复制 GoodCloud 绑定或开通 WAN 管理端口。
+2. 脚本保留 WAN、VLAN 和无线配置，将 eth0.1 从 br-lan 移至新接口 iptv，保留原 wwan 供 GL 使用。IPTV DHCP 不接管默认路由或 DNS。独立区域允许 DHCP、IGMP 和组播 UDP，不添加跨区转发。新增 TCP 5140 规则仅允许当前 WAN 所在 IPv4 私网（/16 至 /30）。换网需复核规则。特殊认证、回看路由需单独配置。
+3. **等脚本提示后**再把光猫 iTV 接到 LAN。90 秒内应取得地址。代理启动后按提示测试播放、回看、联网和 GoodCloud，180 秒内输入 KEEP 保留。最后单独确认是否关闭 Wi-Fi。
+4. 失败或未确认时尝试还原配置和服务，请及时拔掉 iTV 线。软件包不卸载。网络文件会在试用时写入，断电、强制终止、会话卡死时无法保证回滚。勿同时修改配置。/tmp 中的备份在重启后消失。
+
+开发机可在 PATH 提供 OpenWrt uci、jsonfilter 和 busybox 后运行 `python3 test_plan.py` 验证模拟网络配置和回滚。实机部署前仍需验证设备布局。
 
 ## 首次准备
 
@@ -53,11 +82,11 @@ sh /tmp/iptv.sh restore user/iptv-config
 
 在旧机运行 sh /tmp/iptv.sh audit。无需 GitHub 令牌，不修改配置或重启服务。摘要包含 UCI 选定字段、默认路由、接口、监听端口与防火墙部分规则。已省略订阅地址、密码、密钥和地址值。请再检查自定义接口名、区域名等是否适合分享。摘要省略部分匹配条件，不能单独证明端口可从公网访问。
 
-在线 M3U 链接随配置备份，GitHub 仓库读者可以解码。不要上传含个人凭据的配置到共享仓库。新机恢复前先配置并核实运营商网络及管理入口，脚本不迁移 network、dhcp、wireless 或 firewall。远程操作时不要直接解除 LAN 网桥或修改防火墙。rtp2httpd-opkg 不作为运行配置导入。
+在线 M3U 链接随配置备份，GitHub 仓库读者可以解码。不要上传含个人凭据的配置到共享仓库。新机恢复前先配置并核实运营商网络及管理入口，restore 不迁移 network、dhcp、wireless 或 firewall。远程操作时不要直接解除 LAN 网桥或修改防火墙。rtp2httpd-opkg 不作为运行配置导入。
 
 ## MT300N-V2 双网口部署
 
-适用于已将 WAN（eth0.2）接家庭网、物理 LAN（eth0.1，逻辑接口 wwan）接光猫 iTV 的设备。核实 VLAN 和接口映射后再使用。原厂默认网络需单独配置。建议在上级路由器给 WAN 设置 DHCP 地址保留，播放器使用 http://设备WAN地址:5140/playlist.m3u。
+适用于已将 WAN（eth0.2）接家庭网、物理 LAN（eth0.1，逻辑接口 wwan）接光猫 iTV 的设备。核实 VLAN 和接口映射后再使用。新机可参阅上方初始化说明。建议在上级路由器给 WAN 设置 DHCP 地址保留，播放器使用 http://设备WAN地址:5140/playlist.m3u。
 
 - 播放时执行 `sh /tmp/iptv.sh diagnose`，检查 wwan、IPv4、交换机端口 1、默认出口及配置可解析性。端口号依赖交换机映射。若原配置解析失败，请运行 verify 验证临时副本。
 - 建议部署后关闭闲置无线。先验证 GoodCloud 或有线 SSH 可用，再单独执行 `sh /tmp/iptv.sh wifi-off`。确认后保存并重新加载无线。`wifi-on` 可重新开启射频。迁移命令不会自动关闭无线。

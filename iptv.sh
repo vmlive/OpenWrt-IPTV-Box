@@ -77,7 +77,9 @@ audit() {
 }
 diagnose() {
     echo '=== IPTV 接口（无地址） ==='
-    status=$(ubus call network.interface.wwan status 2>/dev/null) || status=
+    iface=wwan
+    [ "$(get network.iptv.device)" != eth0.1 ] || iface=iptv
+    status=$(ubus call "network.interface.$iface" status 2>/dev/null) || status=
     if [ -n "$status" ]; then
         for key in up available pending autostart device l3_device; do
             value=$(printf '%s\n' "$status" | jsonfilter -e "@.$key" 2>/dev/null || :)
@@ -86,7 +88,7 @@ diagnose() {
         if printf '%s\n' "$status" | jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null | grep -q .; then
             echo IPv4=已取得
         else echo IPv4=未检测到; fi
-    else echo 无法读取wwan; fi
+    else echo "无法读取 $iface"; fi
     if command -v swconfig >/dev/null; then
         swconfig dev switch0 port 1 get link 2>/dev/null | awk '{for(i=1;i<=NF;i++)if($i~/^(link|speed):/)print $i}' || :
     fi
@@ -121,6 +123,129 @@ radio() {
     wifi reload
     echo "已提交 mt7628.disabled=$disabled，请核实无线状态"
 }
+# New devices only. Keep GL's wireless repeater (wwan) and management settings.
+get() { uci -q get "$1" || :; }
+plan() {
+    grep -qi 'MT300N-V2' /tmp/sysinfo/model || fail 仅支持MT300N-V2
+    [ "$(cat /etc/glversion)" = 4.3.31 ] || fail 仅支持GL固件4.3.31
+    [ "$(get network.wan.device)" = eth0.2 ] && [ "$(get network.wan.proto)" = dhcp ] &&
+    [ "$(get network.lan.device)" = br-lan ] || fail 需要原厂路由模式和DHCP上网
+    [ -z "$(get network.iptv)" ] && [ "$(get network.wwan.device)" != eth0.1 ] ||
+        fail 已配置IPTV，请使用restore
+    bridge=
+    i=0
+    while [ -n "$(get "network.@device[$i]")" ]; do
+        dev="network.@device[$i]"
+        if [ "$(get "$dev.name")" = br-lan ]; then bridge=$dev; fi
+        i=$((i+1))
+    done
+    [ -n "$bridge" ] && [ "$(get "$bridge.type")" = bridge ] &&
+    [ "$(get "$bridge.ports")" = eth0.1 ] || fail 仅支持br-lan单端口eth0.1，未改动
+    for pkg in network firewall; do
+        changes=$(uci changes "$pkg") || fail 无法读取配置
+        [ -z "$changes" ] || fail 请先处理未提交修改
+        [ -f "/etc/config/$pkg" ] && [ ! -L "/etc/config/$pkg" ] || fail 配置文件异常
+    done
+    uci show firewall > "$tmp/fw"
+    if grep -Eq "[.](name|network)='iptv'|[.]dest_port='5140'|^firewall[.]box_" "$tmp/fw"; then
+        fail 已有IPTV或5140规则，请先核对
+    fi
+    i=0
+    wan_ok=0
+    while [ -n "$(get "firewall.@zone[$i]")" ]; do
+        zone="firewall.@zone[$i]"
+        if [ "$(get "$zone.name")" = wan ]; then
+            case "$(get "$zone.input")" in DROP|REJECT) wan_ok=1;; esac
+        fi
+        i=$((i+1))
+    done
+    [ "$wan_ok" = 1 ] || fail WAN防火墙策略不符
+    command -v fw4 >/dev/null || fail 需要fw4
+    status=$(ubus call network.interface.wan status)
+    addr=$(printf '%s\n' "$status" | jsonfilter -e '@["ipv4-address"][0].address')
+    mask=$(printf '%s\n' "$status" | jsonfilter -e '@["ipv4-address"][0].mask')
+    cidr=$(awk -v ip="$addr" -v m="$mask" 'BEGIN{
+     if(split(ip,a,"[.]")!=4 || m !~ /^[0-9]+$/ || m<16 || m>30) exit 1
+     for(i=1;i<=4;i++) if(a[i]!~/^[0-9]+$/ || a[i]>255) exit 1
+     if(!(a[1]==10 || (a[1]==172 && a[2]>=16 && a[2]<=31 && m>=12) || (a[1]==192 && a[2]==168 && m>=16))) exit 1
+     for(i=1;i<=4;i++){
+      n=m-8*(i-1); step=2^(8-(n<0?0:(n>8?8:n)))
+      printf "%d%s",int(a[i]/step)*step,(i<4?".":"/")
+     }
+     print m
+    }') || fail 未识别到可信私网候选地址，未修改
+    mkdir -p "$tmp/stage" "$tmp/state"
+    for pkg in network firewall; do cp "/etc/config/$pkg" "$tmp/stage/$pkg"; done
+    stage delete "$bridge.ports"
+    stage set "$bridge.bridge_empty=1"
+    stage batch <<EOF_UCI
+set network.iptv=interface
+set network.iptv.device='eth0.1'
+set network.iptv.proto='dhcp'
+set network.iptv.defaultroute='0'
+set network.iptv.peerdns='0'
+set network.iptv.delegate='0'
+set firewall.box_zone=zone
+set firewall.box_zone.name='iptv'
+add_list firewall.box_zone.network='iptv'
+set firewall.box_zone.input='DROP'
+set firewall.box_zone.output='ACCEPT'
+set firewall.box_zone.forward='REJECT'
+set firewall.box_dhcp=rule
+set firewall.box_dhcp.src='iptv'
+set firewall.box_dhcp.family='ipv4'
+set firewall.box_dhcp.proto='udp'
+set firewall.box_dhcp.dest_port='68'
+set firewall.box_dhcp.target='ACCEPT'
+set firewall.box_igmp=rule
+set firewall.box_igmp.src='iptv'
+set firewall.box_igmp.proto='igmp'
+set firewall.box_igmp.family='ipv4'
+set firewall.box_igmp.target='ACCEPT'
+set firewall.box_mcast=rule
+set firewall.box_mcast.src='iptv'
+set firewall.box_mcast.proto='udp'
+set firewall.box_mcast.family='ipv4'
+set firewall.box_mcast.dest_ip='224.0.0.0/4'
+set firewall.box_mcast.target='ACCEPT'
+set firewall.box_http=rule
+set firewall.box_http.src='wan'
+set firewall.box_http.src_ip='$cidr'
+set firewall.box_http.family='ipv4'
+set firewall.box_http.proto='tcp'
+set firewall.box_http.dest_port='5140'
+set firewall.box_http.target='ACCEPT'
+commit network
+commit firewall
+EOF_UCI
+    # Re-read with a fresh delta directory so uncommitted changes cannot pass.
+    mkdir -p "$tmp/clean"
+    [ "$(uci -c "$tmp/stage" -P "$tmp/clean" get network.iptv.device)" = eth0.1 ] &&
+    [ "$(uci -c "$tmp/stage" -P "$tmp/clean" get firewall.box_http.src_ip)" = "$cidr" ] || fail 预检失败
+    echo "计划把 LAN 从 br-lan 分离为 IPTV DHCP，保留 WAN $addr，允许 $cidr 访问 TCP 5140。"
+    echo '不开放 WAN 管理端口，不改 GoodCloud、原无线网络或交换机 VLAN。'
+}
+stage() { uci -c "$tmp/stage" -t "$tmp/state" "$@"; }
+trial() {
+    for pkg in network firewall; do cp -p "/etc/config/$pkg" "$old/$pkg"; done
+    net_pending=1
+    putfile "$tmp/stage/firewall" /etc/config/firewall
+    putfile "$tmp/stage/network" /etc/config/network
+    fw4 check
+    /etc/init.d/network reload
+    /etc/init.d/firewall reload
+    echo '现在请将光猫 iTV 接入 LAN，等待 DHCP（最多 90 秒）。'
+    tries=0
+    while [ "$tries" -lt 45 ]; do
+        if ubus call network.interface.iptv status 2>/dev/null |
+           jsonfilter -e '@["ipv4-address"][0].address' 2>/dev/null | grep -q .; then break; fi
+        sleep 2
+        tries=$((tries+1))
+    done
+    [ "$tries" -lt 45 ] || fail IPTV未取得地址
+    [ "$(ubus call network.interface.iptv status | jsonfilter -e '@.l3_device')" = eth0.1 ] || fail IPTV设备不符
+    ip -4 route show default | grep -q 'dev eth0[.]2' || fail WAN默认路由异常
+}
 case ${1:-} in
   diagnose) diagnose; exit 0;;
   wifi-off|wifi-on) radio "$1"; exit 0;;
@@ -133,22 +258,33 @@ case ${1:-} in
     for c in curl awk jsonfilter uci uclient-fetch sha256sum pidof; do command -v "$c" || echo "缺少 $c"; done
     [ -s "$cfg" ] && echo "找到 $cfg"
     exit 0;;
-  verify|backup|restore) mode=$1;;
+  verify|backup|restore|check-restore|plan|init) mode=$1;;
   *) echo '用法 sh iptv.sh check|audit|diagnose|verify|wifi-off|wifi-on|backup|restore [用户/仓库]'; exit 1;;
 esac
 [ "$(id -u)" = 0 ] || fail 需要以root运行
 for c in curl awk jsonfilter uci sha256sum pidof; do command -v "$c" >/dev/null || fail "缺少 $c，请先安装"; done
 repo=${2:-}
-if [ "$mode" = verify ]; then repo=local/check; fi
+if [ "$mode" = verify ] || [ "$mode" = plan ]; then repo=local/check; fi
 if [ -z "$repo" ]; then ask 'GitHub 用户名/仓库名 > '; repo=$reply; fi
 printf '%s\n' "$repo" | grep -Eq '^[a-zA-Z0-9_-]+/[a-zA-Z0-9_.-]+$' || fail 仓库名无效
 tmp=$(mktemp -d /tmp/iptv.XXXXXX)
 tty_state=
+net_pending=0
 pending=0
 putfile() {
     cp "$1" "$2.iptv-$$" && chmod 600 "$2.iptv-$$" && mv -f "$2.iptv-$$" "$2"
 }
 cleanup() {
+    trap - EXIT HUP INT TERM
+    if [ "$net_pending" = 1 ]; then
+        echo "请拔掉光猫 iTV 网线，原 LAN 的 DHCP 服务将恢复。" >&2
+        echo "正在恢复网络和防火墙，备份目录 $old" >&2
+        for pkg in network firewall; do
+            putfile "$old/$pkg" "/etc/config/$pkg" || echo "回滚失败 $pkg" >&2
+        done
+        /etc/init.d/network reload || :
+        /etc/init.d/firewall reload || :
+    fi
     [ -z "$tty_state" ] || stty "$tty_state"
     if [ "$pending" = 1 ]; then
         echo "恢复未完成，正在回滚。原文件保存在 $old" >&2
@@ -226,7 +362,11 @@ validate() {
     uci -c "$tmp" -P "$tmp/state" show rtp2httpd > "$tmp/show" 2>/dev/null || fail UCI配置无效
     grep -Eq '^rtp2httpd[.][^.=]+=rtp2httpd$' "$tmp/show" || fail 缺少rtp2httpd服务段
 }
-if [ "$mode" != restore ]; then
+case "$mode" in
+    plan) plan; exit 0;;
+    init) plan; approved=$cidr; [ -t 0 ] || fail 需要交互终端;;
+esac
+if [ "$mode" = backup ] || [ "$mode" = verify ]; then
     [ -s "$cfg" ] || fail "没有找到 $cfg，请核实安装的软件"
     cp "$cfg" "$tmp/rtp2httpd"
     validate
@@ -326,7 +466,11 @@ choose 城市或线路; area=$selected
 name="$province--$carrier--$area.iptv"
 lookup
 [ -n "$sha" ] || fail 找不到配置
-confirm "恢复 $province / $carrier / $area 并按需安装、启动 rtp2httpd？"
+case "$mode" in
+    check-restore) echo "只读验证 $name";;
+    init) confirm "确认使用 GoodCloud 或独立管理通道，已拔下 LAN 线，信任 $cidr，按计划初始化并恢复 $name？";;
+    *) confirm "恢复 $province / $carrier / $area 并按需安装、启动 rtp2httpd？";;
+esac
 api "$url/git/blobs/$sha"
 rm -f "$tmp/auth"
 field '@.content' > "$tmp/data"
@@ -340,6 +484,10 @@ validate
 if grep -Fq "file://$playlist" "$tmp/rtp2httpd"; then
     sed -n '2p' "$tmp/package" | codec dec > "$tmp/local"
     [ -s "$tmp/local" ] || fail 播放列表为空
+fi
+if [ "$mode" = check-restore ]; then
+    echo "$name 下载、解码和配置校验通过，未安装软件或修改设备"
+    exit 0
 fi
 if [ ! -x "$svc" ] || ! command -v rtp2httpd >/dev/null; then
     [ ! -e "$cfg" ] && [ ! -e "$svc" ] || fail 检测到残留安装，请先检查
@@ -356,6 +504,11 @@ done
 enabled=disable; running=0
 "$svc" enabled && enabled=enable
 pidof rtp2httpd >/dev/null && running=1
+if [ "$mode" = init ]; then
+    plan
+    [ "$cidr" = "$approved" ] || fail WAN网段已变化
+    trial
+fi
 pending=1
 [ ! -f "$tmp/local" ] || putfile "$tmp/local" "$playlist"
 putfile "$tmp/rtp2httpd" "$cfg"
@@ -363,5 +516,14 @@ putfile "$tmp/rtp2httpd" "$cfg"
 "$svc" restart
 sleep 3
 pidof rtp2httpd >/dev/null || fail '服务未运行，请检查 disabled 设置及 logread -e rtp2httpd'
+if [ "$mode" = init ]; then
+    echo "测试 http://$addr:5140/playlist.m3u 和 GoodCloud。180 秒内输入 KEEP 保留，其他输入或超时回滚。"
+    if ! read -r -t 180 answer || [ "$answer" != KEEP ]; then fail 未确认; fi
+fi
+net_pending=0
 pending=0
 echo "已恢复 $name，进程已启动。原文件在 $old（重启后清除），请实测频道。"
+if [ "$mode" = init ]; then
+    echo '已保留网络设置。仍依赖无线管理时，请在下一个提示选择 n。'
+    radio wifi-off
+fi

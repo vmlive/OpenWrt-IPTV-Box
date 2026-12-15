@@ -47,6 +47,8 @@ Path(args[args.index('-o')+1]).write_text(json.dumps(d))
  P('cfg').write_text('old');P('playlist').write_text('old')
  run('restore','token\n1\n1\n1\nn\n')
  assert P('cfg').read_text()=='old'
+ run('check-restore','token\n1\n1\n1\n')
+ assert P('cfg').read_text()==P('playlist').read_text()=='old'
  P('fail').touch()
  run('restore','token\n1\n1\n1\ny\n',False)
  assert P('cfg').read_text()==P('playlist').read_text()=='old'
@@ -63,6 +65,7 @@ Path(args[args.index('-o')+1]).write_text(json.dumps(d))
   assert P('cfg').read_text()==cfg
  script('uci',"""case "$*" in
  '-q get wireless.mt7628.type') echo mtk;;
+ '-q get network.iptv.device') exit 1;;
  'changes wireless') exit 0;;
  *show*) echo rtp2httpd.main=main;;
  *) echo "$*" >> actions;; esac""")
