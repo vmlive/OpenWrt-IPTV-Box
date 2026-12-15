@@ -1,0 +1,7 @@
+profiles/
+*.iptv
+*.m3u*
+*.conf
+*.log
+.env*
+__pycache__/
